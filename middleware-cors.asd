@@ -7,7 +7,8 @@
                "middleware-backend-clack"
                (:version "policy-protocol" "0.1.0")
                (:version "logic-protocol" "0.2.0")
-               (:version "logic-backend-datalog" "0.2.0"))
+               (:version "logic-backend-datalog" "0.2.0")
+               "bordeaux-threads")
   :pathname "src"
   :serial t
   :components ((:file "package")
