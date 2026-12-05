@@ -1,4 +1,4 @@
-;;;; middleware-cors 0.2.0: CORS-HANDLER, the CORS mixin of middleware-protocol,
+;;;; middleware-cors 0.2.1: CORS-HANDLER, the CORS mixin of middleware-protocol,
 ;;;; conformant to the WHATWG Fetch Standard (https://fetch.spec.whatwg.org/:
 ;;;; 3.3 CORS protocol, 4.8 CORS-preflight fetch, 4.10 CORS check, and "CORS
 ;;;; protocol and HTTP caches"). The allow / deny decisions go through
@@ -117,10 +117,13 @@
 ;;;;   and an "access-control-request-method" header (3.3.2); OPTIONS without
 ;;;;   it reaches the app.
 ;;;;   STATIC "*": ORIGINS is the plain value :ALL, SEND-WILDCARD a plain true
-;;;;   value and CREDENTIALS a plain false value. Then every response that is
-;;;;   not a preflight answer gets Access-Control-Allow-Origin: * and no Vary,
-;;;;   Origin or not. Otherwise every such response gets Vary: Origin: allowed,
-;;;;   refused and no-Origin ones alike ("CORS protocol and HTTP caches").
+;;;;   value, CREDENTIALS a plain false value and POLICY NIL (no :CORS-POLICY
+;;;;   layer). Then every response that is not a preflight answer gets
+;;;;   Access-Control-Allow-Origin: * and no Vary, Origin or not. Otherwise
+;;;;   (a layer included) each request is decided by the policy (allowed: the
+;;;;   obligation's form, "*" too; refused: no Allow-Origin), and every such
+;;;;   response gets Vary: Origin: allowed, refused and no-Origin ones alike
+;;;;   ("CORS protocol and HTTP caches").
 ;;;;   * No ORIGIN: (call-next-method), plus Vary: Origin or the static "*".
 ;;;;     No option function is called.
 ;;;;   * Preflight: answered at once; inner layers and the primary do not run.
@@ -322,13 +325,16 @@ function called once per request (in HANDLE's extent), each value checked (USE-V
                                      function-p 'use-value)))))
 
 (defun %cors-static-wildcard-p (handler)
-  "STATIC \"*\" (file header): from the slots alone, no option function called."
+  "STATIC \"*\" (file header): from the slots alone, no option function called.
+Never with a :CORS-POLICY layer: then EVALUATE-POLICY decides each request."
   (let ((origins (slot-value handler '%cors-origins))
         (wildcard (slot-value handler '%cors-send-wildcard))
-        (credentials (slot-value handler '%cors-credentials)))
+        (credentials (slot-value handler '%cors-credentials))
+        (layer (slot-value handler '%cors-policy)))
     (and (eq origins :all)
          wildcard (not (functionp wildcard))
-         (null credentials))))
+         (null credentials)
+         (null layer))))
 
 ;;; Request readers and strings
 
@@ -463,7 +469,8 @@ non-tokens, \"*\" without credentials, each name as an exact literal."
 (defun %cors-options-policy (handler origins methods allow-headers)
   "The outer layer for these (checked) values; cached by EQUAL on them. Call
 under *CORS-LOCK*."
-  (let ((key (list origins methods allow-headers))
+  ;; A copy: an option list changed in place must not change the cached key.
+  (let ((key (copy-tree (list origins methods allow-headers)))
         (cell (slot-value handler '%cors-outer-cache)))
     (if (and cell (equal key (car cell)))
         (cdr cell)
