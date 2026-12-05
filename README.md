@@ -1,12 +1,12 @@
 # middleware-cors
 
-`cors-handler`, the CORS mixin of [middleware-protocol](https://github.com/egao1980/middleware-protocol): CORS response headers and preflight answers.
+`cors-handler`, the CORS mixin of [middleware-protocol](https://github.com/egao1980/middleware-protocol): CORS response headers and preflight answers, conformant to the [WHATWG Fetch Standard](https://fetch.spec.whatwg.org/) (3.3 CORS protocol, 4.8, 4.10, "CORS protocol and HTTP caches").
 
-- Options `:cors-origins`, `:cors-methods`, `:cors-allow-headers`, `:cors-expose-headers`, `:cors-credentials`, `:cors-max-age`, `:cors-send-wildcard`; each may also be a function of the request.
+- Options `:cors-origins`, `:cors-methods`, `:cors-allow-headers`, `:cors-expose-headers`, `:cors-credentials`, `:cors-max-age`, `:cors-send-wildcard`, `:cors-policy`; each may also be a function of the request.
+- The allow / deny decisions run on [policy-protocol](https://github.com/egao1980/policy-protocol). `cors-decision` and `explain-cors` say why a request was refused; a refusal signals `cors-request-refused`. `:cors-policy` adds a policy layer (also loadable from JSON / TOML) that can only tighten.
 - `cors-headers` gives the headers for an origin; mixins may specialize it.
-- Checked against Flask-CORS 6: `tests/parity/cors_gold.py` writes `tests/gold/cors.sexp`.
-- Package `middleware-cors`, nickname `stack-middleware-cors`. The file header of `src/cors.lisp` is the specification.
-- HTTP request accessors are Clack-specific for now: the mixin reads headers from `clack-request` ([middleware-backend-clack](https://github.com/egao1980/middleware-backend-clack)) and passes other requests through. A later slice makes this backend-neutral.
+- Package `middleware-cors`, nickname `stack-middleware-cors`. The file header of `src/cors.lisp` is the specification. Brief: [cl-stack middleware.md, M3](https://github.com/egao1980/cl-stack/blob/main/docs/capabilities/middleware.md).
+- HTTP request accessors are Clack-specific for now: the mixin reads headers from `clack-request` ([middleware-backend-clack](https://github.com/egao1980/middleware-backend-clack)) and passes other requests through.
 
 ```lisp
 (asdf:load-system "middleware-cors")
@@ -19,12 +19,10 @@
                                 :cors-credentials t))
 ```
 
-From [middleware-protocol 0.2.0](https://github.com/egao1980/middleware-protocol/tree/3b89e54373479b28f43eba09bcf05bcc4db93d9e) (`src/cors.lisp`, M3, middleware-protocol#4), moved with no behaviour change.
+Spec evidence: the [cl-stack-demos `harness/middleware`](https://github.com/egao1980/cl-stack-demos/tree/main/harness/middleware) demo (a browser-side oracle and a 19-row checklist); `tests/spec-test.lisp` pins its cases.
 
 ```sh
 cl-repo test --system middleware-cors
-# regenerate the gold file
-uv run --with flask --with flask-cors python tests/parity/cors_gold.py
 ```
 
 ## License
