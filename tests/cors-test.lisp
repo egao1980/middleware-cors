@@ -1,5 +1,6 @@
-;;;; middleware-cors: CORS-HANDLER (cors.lisp), and parity with
-;;;; Flask-CORS (tests/gold/cors.sexp, from tests/parity/cors_gold.py).
+;;;; middleware-cors: CORS-HANDLER (cors.lisp). The tests from 0.1.0; those that
+;;;; pinned behaviour the Fetch Standard does not allow changed for 0.2.0 (see
+;;;; spec-test.lisp for the spec table).
 
 (in-package #:middleware-cors/tests)
 
@@ -82,16 +83,23 @@
                           (%cors-request :get "origin" +origin-a+))))
     (ok (equal "X-Total, X-Page" (%header response :access-control-expose-headers)))))
 
-(deftest cors-no-origin-is-untouched
+(deftest cors-no-origin-gets-only-vary
+  ;; 0.2.0: was CORS-NO-ORIGIN-IS-UNTOUCHED, "the response, EQ". Fetch, "CORS
+  ;; protocol and HTTP caches": Allow-Origin depends on Origin here, so Vary.
   (let* ((*app-calls* 0)
          (app-response (%app-response))
+         (copy (copy-tree app-response))
          (called nil)
          (handler (%cors-handler :response app-response
                                  :cors-origins (lambda (request)
                                                  (declare (ignore request))
                                                  (setf called t)
-                                                 :all))))
-    (ok (eq app-response (handle handler (%cors-request :get))) "the response, EQ")
+                                                 :all)))
+         (response (handle handler (%cors-request :get))))
+    (ok (equal '("vary") (%cors-header-names response)) "only Vary")
+    (ok (equal "Origin" (%header response :vary)))
+    (ok (equal "text/plain" (%header response :content-type)) "the app's headers stay")
+    (ok (equal copy app-response) "the app's lists are not modified")
     (ok (= 1 *app-calls*))
     (ok (not called) "no option function runs without an Origin")))
 
@@ -162,9 +170,13 @@
          (handler (%cors-handler :cors-origins (list +origin-a+)))
          (simple (handle handler (%cors-request :get "origin" "https://evil.example"))))
     (ok (= 1 *app-calls*) "a simple request still reaches the app")
-    (ok (equal (%app-response) simple) "no headers added")
-    (ok (null (cors-headers handler (%cors-request :get "origin" "https://evil.example")
-                            "https://evil.example" nil)))
+    ;; 0.2.0: was "no headers added" and a NIL CORS-HEADERS. Fetch, "CORS
+    ;; protocol and HTTP caches": a refused response varies on Origin too.
+    (ok (equal '("vary") (%cors-header-names simple)) "only Vary: Origin added")
+    (ok (equal "Origin" (%header simple :vary)))
+    (ok (equal '(:vary "Origin")
+               (cors-headers handler (%cors-request :get "origin" "https://evil.example")
+                             "https://evil.example" nil)))
     (let ((preflight (handle handler (%cors-request :options
                                                     "origin" "https://evil.example"
                                                     "access-control-request-method" "GET"))))
@@ -272,66 +284,3 @@
   (let ((handler (make-handler '(cors-handler function-handler) :function (constantly :plain))))
     (ok (eq :plain (handle handler :not-a-clack-request)))))
 
-;;; Parity with Flask-CORS
-
-(defparameter +cors-parity-differences+
-  ;; id → the headers we send instead of Flask-CORS's (file header of cors.lisp).
-  '(("simple-no-origin" . ())           ; Flask-CORS always_send
-    ("simple-one-origin"                ; Flask-CORS omits Vary for one origin
-     . (("access-control-allow-origin" . "https://a.example") ("vary" . "Origin")))))
-
-(defparameter +cors-list-headers+
-  '("vary" "access-control-allow-methods" "access-control-allow-headers"
-    "access-control-expose-headers"))
-
-(defun %normalize-cors-headers (alist)
-  "ALIST ((name . value) …) with names lowercased, sorted by name; list-valued
-headers become sorted lists of lowercased items."
-  (sort (loop for (name . value) in alist
-              for key = (string-downcase (string name))
-              collect (cons key
-                            (if (member key +cors-list-headers+ :test #'string=)
-                                (sort (mapcar (lambda (item)
-                                                (string-downcase (string-trim " " item)))
-                                              (uiop:split-string value :separator ","))
-                                      #'string<)
-                                value)))
-        #'string< :key #'car))
-
-(defun %cors-gold-cases ()
-  (with-open-file (in (asdf:system-relative-pathname "middleware-cors" "tests/gold/cors.sexp"))
-    (with-standard-io-syntax
-      (let ((*read-eval* nil)
-            (*package* (find-package '#:middleware-cors/tests)))
-        (loop for case = (read in nil in)
-              until (eq case in)
-              collect case)))))
-
-(defun %flask-options->initargs (options)
-  (loop for (key value) on options by #'cddr
-        append (list (ecase key
-                       (:origins :cors-origins)
-                       (:methods :cors-methods)
-                       (:allow-headers :cors-allow-headers)
-                       (:expose-headers :cors-expose-headers)
-                       (:supports-credentials :cors-credentials)
-                       (:max-age :cors-max-age))
-                     value)))
-
-(deftest cors-parity-with-flask-cors
-  (let ((cases (%cors-gold-cases)))
-    (ok (<= 15 (length cases)) "the gold file is there")
-    (dolist (case cases)
-      (destructuring-bind (&key id options method headers status response) case
-        (let* ((env-headers (loop for (name . value) in headers
-                                  collect name collect value))
-               (actual (handle (apply #'%cors-handler (%flask-options->initargs options))
-                               (apply #'%cors-request method env-headers)))
-               (expected (let ((difference (assoc id +cors-parity-differences+ :test #'string=)))
-                           (if difference (cdr difference) response))))
-          (ok (eql status (first actual)) (format nil "~A: status" id))
-          (ok (equal (%normalize-cors-headers expected)
-                     (%normalize-cors-headers
-                      (loop for name in (%cors-header-names actual)
-                            collect (cons name (%header actual name)))))
-              (format nil "~A: CORS headers" id)))))))

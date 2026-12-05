@@ -1,4 +1,11 @@
-;;;; middleware-cors: CORS-HANDLER, the CORS mixin (middleware-protocol#4).
+;;;; middleware-cors 0.2.0: CORS-HANDLER, the CORS mixin of middleware-protocol,
+;;;; conformant to the WHATWG Fetch Standard (https://fetch.spec.whatwg.org/:
+;;;; 3.3 CORS protocol, 4.8 CORS-preflight fetch, 4.10 CORS check, and "CORS
+;;;; protocol and HTTP caches"). The allow / deny decisions go through
+;;;; policy-protocol (rule rules-and-logic; brief: cl-stack
+;;;; docs/capabilities/middleware.md, M3). Header formatting, list splitting,
+;;;; Vary merging and the option type checks stay plain Lisp.
+;;;; Spec evidence: the cl-stack-demos harness/middleware oracle and checklist.
 ;;;;
 ;;;; CORS-HANDLER (a mixin, subclass of HANDLER)
 ;;;;
@@ -11,74 +18,154 @@
 ;;;;     :CORS-CREDENTIALS    CORS-HANDLER-CREDENTIALS    NIL
 ;;;;     :CORS-MAX-AGE        CORS-HANDLER-MAX-AGE        NIL
 ;;;;     :CORS-SEND-WILDCARD  CORS-HANDLER-SEND-WILDCARD  NIL
+;;;;     :CORS-POLICY         CORS-HANDLER-POLICY         NIL
 ;;;;   * ORIGINS: :ALL, a string, or a list of strings. An origin is allowed
-;;;;     when it is STRING-EQUAL to one of them (any origin for :ALL).
-;;;;   * METHODS: a list of method names, strings or keywords. The requested
-;;;;     method is compared with STRING-EQUAL.
+;;;;     when, with its scheme and host lowercased, it equals one of them
+;;;;     (likewise lowercased); any well-formed origin for :ALL. "null" is an
+;;;;     origin like any other (RFC 6454 6.1). Configured values are not
+;;;;     checked for being serialized origins ("https://a.example/" matches
+;;;;     nothing).
+;;;;   * METHODS: a list of method names, strings or keywords (a keyword
+;;;;     stands for its SYMBOL-NAME). Compared byte for byte (STRING=) with
+;;;;     the requested method (4.8 step 7.5; methods are case-sensitive,
+;;;;     2.2.1). GET, HEAD and POST (the CORS-safelisted methods) pass without
+;;;;     being listed. "*" allows every method when credentials are off, and
+;;;;     is a plain name when they are on (3.3.4, 3.3.5).
 ;;;;   * ALLOW-HEADERS: :ALL or a list of header names (strings or keywords),
-;;;;     compared with STRING-EQUAL.
-;;;;   * EXPOSE-HEADERS: a list of header names.
+;;;;     compared case-insensitively. :ALL allows every name, Authorization
+;;;;     too. "*" allows every name but Authorization when credentials are off
+;;;;     (Authorization must be listed by name, 2.2.2 "CORS non-wildcard
+;;;;     request-header name"), and is a plain name when they are on.
+;;;;   * EXPOSE-HEADERS: a list of header names, sent as written ("*" too).
 ;;;;   * CREDENTIALS, SEND-WILDCARD: generalized booleans.
 ;;;;   * MAX-AGE: NIL or a non-negative integer, seconds.
+;;;;   * POLICY: NIL, a POLICY-PROTOCOL:POLICY, a POLICY-PROTOCOL:LAYERED-POLICY,
+;;;;     or a symbol naming one (DEFPOLICY): an extra INNER layer (below).
 ;;;;   Any of these values may instead be a FUNCTION of one argument, the
-;;;;   request, called for each request that carries an Origin header; its
-;;;;   value is then read as above. A value of the wrong type given at
-;;;;   MAKE-INSTANCE signals TYPE-ERROR there; a function's value of the wrong
-;;;;   type signals TYPE-ERROR when the request is handled.
-;;;;   No rules engine: an origin test is a membership test. A policy (allow
-;;;;   lists from configuration, policy-protocol) goes in a function value.
+;;;;   request, called per request (only for requests with an Origin header);
+;;;;   its value is then read as above.
+;;;;
+;;;; OPTION ERRORS
+;;;;
+;;;;   A value of the wrong type signals CORS-OPTION-ERROR, a TYPE-ERROR:
+;;;;     CORS-OPTION-ERROR-OPTION      the initarg, e.g. :CORS-MAX-AGE
+;;;;     CORS-OPTION-ERROR-FUNCTION-P  true when the value came from a function
+;;;;     TYPE-ERROR-DATUM              the value
+;;;;     TYPE-ERROR-EXPECTED-TYPE      a readable type built from CL types only,
+;;;;                                   e.g. (OR NULL (INTEGER 0)); never a
+;;;;                                   symbol of this package
+;;;;   Its report names the option and says what is wanted, e.g.
+;;;;     CORS option :CORS-MAX-AGE: "600" is not NIL or a non-negative integer
+;;;;   (plus "(the value of its function)" for a function's value).
+;;;;   * At MAKE-INSTANCE, for a plain value: restart STORE-VALUE (value):
+;;;;     store VALUE in the option instead; it is checked again.
+;;;;   * When a request is handled, for a function's value: restart USE-VALUE
+;;;;     (value): use VALUE for this request only; it is checked again.
+;;;;   A circular or dotted list is of the wrong type: CORS-OPTION-ERROR, never
+;;;;   a hang. (SETF CORS-HANDLER-…) does not check; the next request does.
+;;;;
+;;;; THE POLICY (policy-protocol 0.1.0, on logic-protocol's default Datalog
+;;;; backend, which loading logic-backend-datalog installs)
+;;;;
+;;;;   (CORS-POLICY handler request) → the POLICY-PROTOCOL policy (a POLICY or
+;;;;   a LAYERED-POLICY) the request is decided with. The default method builds
+;;;;   the outer layer from the option values (cached while they are plain
+;;;;   values) and, when :CORS-POLICY is given, adds it as an INNER layer: it
+;;;;   can only tighten (a forbid refuses; its permits change nothing). The
+;;;;   vocabulary, shared with policies loaded from data (POLICY-PROTOCOL:
+;;;;   LOAD-POLICY; JSON / TOML through the policy-protocol/settings system):
+;;;;     action "origin"  resource: the Origin value, scheme and host
+;;;;                      lowercased
+;;;;     action "method"  resource: Access-Control-Request-Method as sent
+;;;;     action "header"  resources: the Access-Control-Request-Headers
+;;;;                      names, lowercased
+;;;;     context facts    (credentials) when credentials are on,
+;;;;                      (preflight) on a preflight
+;;;;   A check passes when its decision's effect is :PERMIT. The Allow-Origin
+;;;;   form ("*", the origin echoed, or none) is decided by the policy too
+;;;;   (e.g. an obligation of the origin permit); "*" never with credentials.
+;;;;   POLICY-PROTOCOL and LOGIC-PROTOCOL conditions pass through unwrapped.
+;;;;
+;;;; THE DECISION
+;;;;
+;;;;   (CORS-DECISION handler request) → a CORS-DECISION:
+;;;;     CORS-DECISION-ORIGIN          the Origin header as sent, or NIL
+;;;;     CORS-DECISION-PREFLIGHT-P     true for a preflight
+;;;;     CORS-DECISION-ALLOWED-P       true when every check passed
+;;;;     CORS-DECISION-REFUSAL         NIL, or the first check that failed:
+;;;;                                   :ORIGIN (absent, malformed, or not
+;;;;                                   allowed), :METHOD, :HEADERS
+;;;;     CORS-DECISION-ALLOW-ORIGIN    "*", the origin as sent, or NIL
+;;;;     CORS-DECISION-VARY-ORIGIN-P   true when responses carry Vary: Origin
+;;;;     CORS-DECISION-POLICY          the policy evaluated (CORS-POLICY)
+;;;;     CORS-DECISION-POLICY-DECISIONS  alist (CHECK . POLICY-PROTOCOL:DECISION),
+;;;;                                   CHECK :ORIGIN, :METHOD or :HEADERS, for
+;;;;                                   the checks that ran, in that order
+;;;;   (EXPLAIN-CORS handler request &optional stream) → the explanation as
+;;;;   text (a string; with STREAM, written there and NIL returned): one line
+;;;;   saying whether the request is allowed and, for a refusal, which check
+;;;;   failed, naming the origin, the method or the header names; then the
+;;;;   POLICY-PROTOCOL:POLICY-EXPLAIN text of that check's decision.
 ;;;;
 ;;;; HANDLE :AROUND on (CORS-HANDLER CLACK-REQUEST)
 ;;;;
 ;;;;   ORIGIN is the request's "origin" header (the env's :HEADERS hash table,
-;;;;   lowercase keys). A PREFLIGHT is an :OPTIONS request with an
-;;;;   "access-control-request-method" header.
-;;;;   * No ORIGIN: (call-next-method), the response unchanged (EQ). No option
-;;;;     function is called.
+;;;;   lowercase keys). Well-formed: "null", or scheme "://" host [":" port]
+;;;;   (RFC 6454 7.1, 3.3.4 origin-or-null): anything else (two values joined
+;;;;   by commas, a space-separated origin list, a path) is refused (RFC 6454
+;;;;   7.3) and never echoed. A PREFLIGHT is an :OPTIONS request with ORIGIN
+;;;;   and an "access-control-request-method" header (3.3.2); OPTIONS without
+;;;;   it reaches the app.
+;;;;   STATIC "*": ORIGINS is the plain value :ALL, SEND-WILDCARD a plain true
+;;;;   value and CREDENTIALS a plain false value. Then every response that is
+;;;;   not a preflight answer gets Access-Control-Allow-Origin: * and no Vary,
+;;;;   Origin or not. Otherwise every such response gets Vary: Origin: allowed,
+;;;;   refused and no-Origin ones alike ("CORS protocol and HTTP caches").
+;;;;   * No ORIGIN: (call-next-method), plus Vary: Origin or the static "*".
+;;;;     No option function is called.
 ;;;;   * Preflight: answered at once; inner layers and the primary do not run.
 ;;;;     The response is (200 headers ()), HEADERS being (cors-headers handler
 ;;;;     request origin t): empty for a refused origin.
 ;;;;   * Otherwise: (map-response (call-next-method) f), F adding
 ;;;;     (cors-headers handler request origin nil) to the immediate response or
 ;;;;     the streamed head, in a NEW list (the response's own lists are not
-;;;;     modified). A refused origin adds nothing (the response comes back EQUAL).
-;;;;     A response that already has Access-Control-Allow-Origin is left as it
-;;;;     is. A Vary header already there gets ", Origin" appended (unless it
-;;;;     already names Origin) instead of a second Vary header.
+;;;;     modified). A response that already has Access-Control-Allow-Origin is
+;;;;     left as it is. A Vary header already there gets ", Origin" appended
+;;;;     (unless it already names Origin) instead of a second Vary header.
+;;;;   * A request with ORIGIN whose decision is a refusal (origin, method or
+;;;;     headers) SIGNALs CORS-REQUEST-REFUSED (a CONDITION, not an error;
+;;;;     reader CORS-REFUSED-DECISION) before answering: a HANDLER-BIND around
+;;;;     HANDLE may log it (EXPLAIN-CORS); unhandled, nothing happens.
 ;;;;   For requests that are not CLACK-REQUESTs the method does not apply
 ;;;;   (pass-through).
 ;;;;
 ;;;; CORS-HEADERS handler request origin preflight-p → plist
 ;;;;
-;;;;   The CORS headers for ORIGIN (a string), as a property list of keyword
-;;;;   names and string values, in this order, each only when it applies:
-;;;;     :ACCESS-CONTROL-ALLOW-ORIGIN      ORIGIN as sent, or "*" when ORIGINS
-;;;;                                       is :ALL, SEND-WILDCARD is true and
-;;;;                                       CREDENTIALS is false. Never "*" with
-;;;;                                       credentials.
-;;;;     :VARY                             "Origin", unless the origin sent is "*".
-;;;;     :ACCESS-CONTROL-ALLOW-CREDENTIALS "true" when CREDENTIALS is true.
+;;;;   The headers for ORIGIN (a string, or NIL for no Origin), as a property
+;;;;   list of keyword names and string values, in this order, each only when
+;;;;   it applies:
+;;;;     :ACCESS-CONTROL-ALLOW-ORIGIN      CORS-DECISION-ALLOW-ORIGIN.
+;;;;     :VARY                             "Origin" when
+;;;;                                       CORS-DECISION-VARY-ORIGIN-P.
+;;;;     :ACCESS-CONTROL-ALLOW-CREDENTIALS "true" when CREDENTIALS is true and
+;;;;                                       the origin is allowed.
 ;;;;     :ACCESS-CONTROL-EXPOSE-HEADERS    EXPOSE-HEADERS joined with ", ", when
-;;;;                                       not empty.
-;;;;   and for a preflight whose requested method is in METHODS, also:
-;;;;     :ACCESS-CONTROL-ALLOW-METHODS     METHODS (upcased) joined with ", ".
+;;;;                                       not empty and the origin is allowed.
+;;;;   and for a preflight whose origin and method are allowed, also:
+;;;;     :ACCESS-CONTROL-ALLOW-METHODS     METHODS as written, joined with ", ".
 ;;;;     :ACCESS-CONTROL-ALLOW-HEADERS     the names in the request's
 ;;;;                                       "access-control-request-headers"
 ;;;;                                       (split on commas, trimmed, as written)
-;;;;                                       that ALLOW-HEADERS allows, joined with
-;;;;                                       ", "; absent when none.
+;;;;                                       that are allowed, joined with ", ";
+;;;;                                       absent when none.
 ;;;;     :ACCESS-CONTROL-MAX-AGE           MAX-AGE in decimal, when not NIL.
-;;;;   NIL for a refused origin. Mixins may specialize it and reach the default
-;;;;   with CALL-NEXT-METHOD.
+;;;;   A refused origin: (:VARY "Origin") on a response that varies, NIL on a
+;;;;   preflight answer (no CORS headers at all, 4.8 step 8). Mixins may
+;;;;   specialize it and reach the default with CALL-NEXT-METHOD.
 ;;;;
-;;;; Parity: Flask-CORS 6 (tests/parity/cors_gold.py → tests/gold/cors.sexp),
-;;;; with two deliberate differences, pinned in tests/cors-test.lisp: no
-;;;; Origin header means no CORS headers (Flask-CORS's always_send sends the
-;;;; configured origins), and Vary: Origin goes with every echoed origin
-;;;; (Flask-CORS omits it for a single configured origin). Header lists are
-;;;; compared as sets: Flask-CORS sorts them.
-;;;;
-;;;; Moved from middleware-protocol 0.2.0 (src/cors.lisp) with no behaviour change.
+;;;; Out of scope: the preflight cache, Private Network Access
+;;;; (Access-Control-Allow-Private-Network), regex origins (a glob in a
+;;;; :CORS-POLICY layer, or a function), per-route options.
 
 (in-package #:middleware-cors)
 
@@ -95,11 +182,73 @@
                       :accessor cors-handler-credentials)
    (%cors-max-age :initarg :cors-max-age :initform nil :accessor cors-handler-max-age)
    (%cors-send-wildcard :initarg :cors-send-wildcard :initform nil
-                        :accessor cors-handler-send-wildcard))
+                        :accessor cors-handler-send-wildcard)
+   (%cors-policy :initarg :cors-policy :initform nil :accessor cors-handler-policy))
   (:documentation "Mixin answering CORS preflights and adding CORS headers (file header)."))
 
 (defgeneric cors-headers (handler request origin preflight-p)
-  (:documentation "The CORS headers for ORIGIN as a plist, NIL for a refused origin (file header)."))
+  (:documentation "The CORS headers for ORIGIN (a string or NIL) as a plist (file header)."))
+
+(defgeneric cors-policy (handler request)
+  (:documentation "The policy-protocol policy REQUEST is decided with (file header, THE POLICY)."))
+
+;;; Conditions (file header, OPTION ERRORS and HANDLE)
+
+(define-condition cors-option-error (type-error)
+  ((option :initarg :option :reader cors-option-error-option
+           :documentation "The initarg, e.g. :CORS-MAX-AGE.")
+   (function-p :initarg :function-p :initform nil :reader cors-option-error-function-p
+               :documentation "True when the value came from the option's function."))
+  (:report (lambda (c s)
+             (format s "CORS option ~S: ~S is not ~A~:[~; (the value of its function)~]"
+                     (cors-option-error-option c) (type-error-datum c)
+                     (%cors-type-description (type-error-expected-type c))
+                     (cors-option-error-function-p c))))
+  (:documentation "A CORS option value of the wrong type (file header, OPTION ERRORS)."))
+
+(defun %cors-type-description (type)
+  "TYPE in words, for the report of CORS-OPTION-ERROR."
+  (format nil "of type ~S" type))
+
+(define-condition cors-request-refused (condition)
+  ((decision :initarg :decision :reader cors-refused-decision
+             :documentation "The CORS-DECISION."))
+  (:report (lambda (c s)
+             (format s "CORS request refused (~(~A~))"
+                     (cors-decision-refusal (cors-refused-decision c)))))
+  (:documentation "Signalled (not an error) for a refused CORS request (file header, HANDLE)."))
+
+;;; The decision (file header, THE DECISION)
+
+(defclass cors-decision ()
+  ((origin :initarg :origin :initform nil :reader cors-decision-origin)
+   (preflight-p :initarg :preflight-p :initform nil :reader cors-decision-preflight-p)
+   (allowed-p :initarg :allowed-p :initform nil :reader cors-decision-allowed-p)
+   (refusal :initarg :refusal :initform nil :reader cors-decision-refusal)
+   (allow-origin :initarg :allow-origin :initform nil :reader cors-decision-allow-origin)
+   (vary-origin-p :initarg :vary-origin-p :initform nil :reader cors-decision-vary-origin-p)
+   (policy :initarg :policy :initform nil :reader cors-decision-policy)
+   (policy-decisions :initarg :policy-decisions :initform '()
+                     :reader cors-decision-policy-decisions))
+  (:documentation "How a request was decided, with the policy-protocol decisions (file header)."))
+
+(defun %not-implemented (name)
+  (error "~S is not implemented yet (middleware-cors 0.2.0 contract)" name))
+
+(defmethod cors-policy ((handler cors-handler) request)
+  "The default policy (file header, THE POLICY)."
+  (declare (ignore request))
+  (%not-implemented 'cors-policy))
+
+(defun cors-decision (handler request)
+  "The CORS-DECISION for REQUEST (file header, THE DECISION)."
+  (declare (ignore handler request))
+  (%not-implemented 'cors-decision))
+
+(defun explain-cors (handler request &optional stream)
+  "Why REQUEST is allowed or refused, as text (file header, THE DECISION)."
+  (declare (ignore handler request stream))
+  (%not-implemented 'explain-cors))
 
 ;;; Option types: one table, used at MAKE-INSTANCE and per request.
 
@@ -130,7 +279,8 @@
     (%cors-expose-headers . %cors-names-value)
     (%cors-credentials . t)
     (%cors-max-age . %cors-max-age-value)
-    (%cors-send-wildcard . t))
+    (%cors-send-wildcard . t)
+    (%cors-policy . (or null symbol policy-protocol:policy policy-protocol:layered-policy)))
   "Slot name → type of a plain value (file header).")
 
 (defun %cors-check (value type)
