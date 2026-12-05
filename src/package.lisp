@@ -30,4 +30,5 @@ on policy-protocol (file header of cors.lisp).")
            #:cors-option-error-option
            #:cors-option-error-function-p
            #:cors-request-refused
-           #:cors-refused-decision))
+           #:cors-refused-decision
+           #:cors-refused-reason))
