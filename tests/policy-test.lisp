@@ -159,3 +159,40 @@
                             (%cors-request :get "origin" "https://a.example https://b.example"))))
       (ok (eq :origin (cors-decision-refusal d)) "a malformed Origin is refused")
       (ok (null (cors-decision-allow-origin d)) "and never echoed"))))
+
+;;; 0.2.1: a :CORS-POLICY layer turns off the static "*" (#8)
+
+(deftest cors-layer-disables-static-wildcard
+  (let* ((layer (policy-protocol:load-policy +data-policy+))
+         (handler (%cors-handler :cors-send-wildcard t :cors-policy layer)))
+    (testing "with a layer: decided per request"
+      (let ((response (handle handler (%cors-request :get "origin" +origin-b+))))
+        (ok (null (%header response :access-control-allow-origin)) "B: forbidden, no Allow-Origin")
+        (ok (equal "Origin" (%header response :vary)) "B: Vary: Origin"))
+      (let ((response (handle handler (%cors-request :get "origin" +origin-a+))))
+        (ok (equal "*" (%header response :access-control-allow-origin)) "A: the obligation's *")
+        (ok (equal "Origin" (%header response :vary)) "A: Vary: Origin"))
+      (let ((response (handle handler (%cors-request :get))))
+        (ok (null (%header response :access-control-allow-origin)) "no Origin: no Allow-Origin")
+        (ok (equal "Origin" (%header response :vary)) "no Origin: Vary: Origin"))))
+  (let ((handler (%cors-handler :cors-send-wildcard t)))
+    (testing "without a layer: static *"
+      (let ((response (handle handler (%cors-request :get "origin" +origin-b+))))
+        (ok (equal "*" (%header response :access-control-allow-origin)))
+        (ok (null (%header response :vary)) "no Vary"))
+      (let ((response (handle handler (%cors-request :get))))
+        (ok (equal "*" (%header response :access-control-allow-origin)))
+        (ok (null (%header response :vary)) "no Vary")))))
+
+;;; 0.2.1: the policy cache key is a copy of the option lists (#9)
+
+(deftest cors-policy-cache-follows-option-lists-changed-in-place
+  (let* ((origins (list +origin-a+))
+         (handler (%cors-handler :cors-origins origins))
+         (request (%cors-request :get "origin" +origin-b+))
+         (before (cors-policy handler request)))
+    (ok (not (cors-decision-allowed-p (cors-decision handler request))) "B: not listed yet")
+    (setf (first origins) +origin-b+)          ; the same list object the slot holds
+    (ok (not (eq before (cors-policy handler request))) "the policy is rebuilt")
+    (ok (cors-decision-allowed-p (cors-decision handler request)) "B: listed now")
+    (ok (equal +origin-b+ (%header (handle handler request) :access-control-allow-origin)))))
