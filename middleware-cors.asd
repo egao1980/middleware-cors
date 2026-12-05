@@ -1,5 +1,5 @@
 (defsystem "middleware-cors"
-  :version "0.2.1"
+  :version "0.2.2"
   :description "middleware-protocol mixin CORS-HANDLER: CORS headers and preflight answers for Clack requests, Fetch-spec conformant, decided on policy-protocol"
   :author "egao1980"
   :license "MIT"
