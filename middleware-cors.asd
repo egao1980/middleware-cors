@@ -1,11 +1,11 @@
 (defsystem "middleware-cors"
-  :version "0.3.0"
+  :version "0.3.1"
   :description "middleware-protocol mixin CORS-HANDLER: CORS headers and preflight answers for Clack requests, Fetch-spec conformant, decided on policy-protocol"
   :author "egao1980"
   :license "MIT"
   :depends-on ((:version "middleware-protocol" "0.3.0")
                "middleware-backend-clack"
-               (:version "policy-protocol" "0.3.0")
+               (:version "policy-protocol" "0.4.0")
                (:version "logic-protocol" "0.3.0")
                (:version "logic-backend-datalog" "0.3.0")
                "bordeaux-threads")

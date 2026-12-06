@@ -28,6 +28,7 @@ cl-repo test --system middleware-cors
 
 ## Changes
 
+- 0.3.1: one `cors-options` policy again (#15): the per-action defaults are scoped to their action (policy-protocol#10, `:for-action`); no per-action policies, no `other-action-*` permits, no per-check policy lookup. Same refusals; permits name their own rule. Needs policy-protocol 0.4.0.
 - 0.3.0: no global lock (#10); options layers back on `:forbid-overrides`, one per action, each with a named default forbid (`origin-not-allowed`, `method-not-allowed`, `header-not-allowed`); option values match as `(:exact ...)` patterns. Needs policy-protocol 0.3.0.
 - 0.2.2: refusals name a rule and say what is allowed (#12).
 
