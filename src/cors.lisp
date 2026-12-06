@@ -1,4 +1,4 @@
-;;;; middleware-cors 0.2.2: CORS-HANDLER, the CORS mixin of middleware-protocol,
+;;;; middleware-cors 0.3.0: CORS-HANDLER, the CORS mixin of middleware-protocol,
 ;;;; conformant to the WHATWG Fetch Standard (https://fetch.spec.whatwg.org/:
 ;;;; 3.3 CORS protocol, 4.8 CORS-preflight fetch, 4.10 CORS check, and "CORS
 ;;;; protocol and HTTP caches"). The allow / deny decisions go through
@@ -64,16 +64,17 @@
 ;;;;   A circular or dotted list is of the wrong type: CORS-OPTION-ERROR, never
 ;;;;   a hang. (SETF CORS-HANDLER-…) does not check; the next request does.
 ;;;;
-;;;; THE POLICY (policy-protocol 0.1.0, on logic-protocol's default Datalog
+;;;; THE POLICY (policy-protocol 0.3.0, on logic-protocol's default Datalog
 ;;;; backend, which loading logic-backend-datalog installs)
 ;;;;
 ;;;;   (CORS-POLICY handler request) → the POLICY-PROTOCOL policy (a POLICY or
-;;;;   a LAYERED-POLICY) the request is decided with. The default method builds
-;;;;   the outer layer from the option values (cached while they are plain
-;;;;   values) and, when :CORS-POLICY is given, adds it as an INNER layer: it
-;;;;   can only tighten (a forbid refuses; its permits change nothing). The
-;;;;   vocabulary, shared with policies loaded from data (POLICY-PROTOCOL:
-;;;;   LOAD-POLICY; JSON / TOML through the policy-protocol/settings system):
+;;;;   a LAYERED-POLICY) the request is decided with. The default method returns
+;;;;   a LAYERED-POLICY of the options layers built from the option values
+;;;;   (cached while they are plain values) and, when :CORS-POLICY is given, of
+;;;;   it as an INNER layer: it can only tighten (a forbid refuses; its permits
+;;;;   change nothing). The vocabulary, shared with policies loaded from data
+;;;;   (POLICY-PROTOCOL:LOAD-POLICY; JSON / TOML through the
+;;;;   policy-protocol/settings system):
 ;;;;     action "origin"  resource: the Origin value, scheme and host
 ;;;;                      lowercased
 ;;;;     action "method"  resource: Access-Control-Request-Method as sent
@@ -84,13 +85,24 @@
 ;;;;   A check passes when its decision's effect is :PERMIT. The Allow-Origin
 ;;;;   form ("*", the origin echoed, or none) is decided by the policy too
 ;;;;   (e.g. an obligation of the origin permit); "*" never with credentials.
-;;;;   The options layer ("cors-options") combines :LAST-MATCH: first one
-;;;;   fallback forbid per action that names what is allowed ("origin-not-
-;;;;   allowed", "method-not-allowed", "header-not-allowed"; none for :ALL),
-;;;;   then the permits, then the hard forbids (malformed origin, non-token
-;;;;   names, Authorization under "*"). So a hard forbid beats any permit and
-;;;;   every refusal by this layer names a rule and its :FEEDBACK.
+;;;;   The options layers: one POLICY per action, each named "cors-options",
+;;;;   :FORBID-OVERRIDES over the permits and the hard forbids (malformed
+;;;;   origin, non-token names, Authorization under "*"), with a named default
+;;;;   forbid that says what is allowed ("origin-not-allowed",
+;;;;   "method-not-allowed", "header-not-allowed"; none for :ALL), and a
+;;;;   permit for the other two actions ("other-action-…"). So a hard forbid
+;;;;   beats any permit and every refusal by these layers names a rule and its
+;;;;   :FEEDBACK. With the default method each check is evaluated on its own
+;;;;   action's options layer (plus :CORS-POLICY), so a permit names its rule;
+;;;;   a policy from another CORS-POLICY method decides every check as it is.
+;;;;   Options values are matched exactly ((:EXACT "…") patterns).
 ;;;;   POLICY-PROTOCOL and LOGIC-PROTOCOL conditions pass through unwrapped.
+;;;;
+;;;; THREADS
+;;;;
+;;;;   A handler may serve requests on many threads at once. No lock is held
+;;;;   while option functions, CORS-POLICY methods or the policy engine run;
+;;;;   a per-handler lock guards only reading and replacing the policy caches.
 ;;;;
 ;;;; THE DECISION
 ;;;;
@@ -201,10 +213,12 @@
    (%cors-send-wildcard :initarg :cors-send-wildcard :initform nil
                         :accessor cors-handler-send-wildcard)
    (%cors-policy :initarg :cors-policy :initform nil :accessor cors-handler-policy)
-   ;; Caches of the built policy (THE POLICY): (key . policy) and
-   ;; ((outer . layer) . layered). Read and written under *CORS-LOCK*.
+   ;; Caches of the built policies (THE POLICY): (key . options-policies) and
+   ;; ((options layer) . (policy . check-policies)). A cell is never changed;
+   ;; the lock guards only reading and replacing it.
    (%cors-outer-cache :initform nil)
-   (%cors-layered-cache :initform nil))
+   (%cors-layered-cache :initform nil)
+   (%cors-cache-lock :initform (bt:make-lock "middleware-cors cache")))
   (:documentation "Mixin answering CORS preflights and adding CORS headers (file header)."))
 
 (defgeneric cors-headers (handler request origin preflight-p)
@@ -423,149 +437,158 @@ Never with a :CORS-POLICY layer: then EVALUATE-POLICY decides each request."
 (defparameter +cors-safelisted-methods+ '("GET" "HEAD" "POST")
   "CORS-safelisted methods (Fetch 2.2.1): pass without being listed.")
 
-(defun %cors-literal-p (name chars)
-  "NAME is non-empty and has none of CHARS: usable as a literal pattern."
-  (and (plusp (length name)) (not (find-if (lambda (c) (find c chars)) name))))
-
-;;; The options layer combines :LAST-MATCH over three groups, in this order:
-;;;   1. a FALLBACK forbid per action, on every resource ("<action>-not-allowed",
-;;;      :feedback naming what is allowed): a default deny that names a rule;
-;;;   2. the PERMITS for the configured values;
-;;;   3. the HARD forbids (malformed origin, non-tokens, Authorization under "*").
-;;; The last rule that applies wins, so a hard forbid beats every permit and a
-;;; permit beats the fallback: per resource the same effect as :FORBID-OVERRIDES
-;;; with a named forbid where a resource was undecided before.
-;;; (policy-protocol#7: a named default under :FORBID-OVERRIDES would replace this.)
-;;; Each function below returns (FALLBACKS PERMITS FORBIDS).
+(defparameter +cors-actions+ '("origin" "method" "header")
+  "The actions of the vocabulary, one options policy each.")
 
 (defun %cors-names-text (names)
   "NAMES joined with \", \", or \"none\"."
   (if names (%cors-join names) "none"))
 
-(defun %cors-origin-rules (origins)
-  (list
-   (unless (eq origins :all)
-     (list `(forbid :id "origin-not-allowed" :action "origin"
-                    :feedback ,(format nil "The origin is not in the allowed origins (~A)."
-                                       (%cors-names-text (if (stringp origins)
-                                                             (list origins)
-                                                             origins))))))
-   (if (eq origins :all)
-       '((permit :id "origin-any" :action "origin" :resource "*"
-          :when (or (credentials) (not (send-wildcard)))
-          :obligation (allow-origin "echo"))
-         (permit :id "origin-any-wildcard" :action "origin" :resource "*"
-          :when (and (send-wildcard) (not (credentials)))
-          :obligation (allow-origin "*")))
-       ;; Literal globs only: a value with * ? \ can equal no serialized origin.
-       (loop for origin in (if (stringp origins) (list origins) origins)
-             for i from 0
-             for lower = (string-downcase origin)
-             when (%cors-literal-p lower "*?\\")
-               collect `(permit :id ,(format nil "origin-~D" i) :action "origin"
-                                :resource ,lower :obligation (allow-origin "echo"))))
-   (list '(forbid :id "origin-malformed" :action "origin" :when (malformed-origin)
-           :feedback "The Origin header is not a serialized origin or \"null\" (RFC 6454 7.1, 7.3)."))))
+;;; Each function below returns (values DEFAULT RULES) for one action: the
+;;; named default forbid (NIL: none) and the permits and hard forbids.
 
-(defun %cors-token-rules (action names fallback-feedback)
-  "Rules for the method or header NAMES (strings, as compared): a fallback
-forbid with FALLBACK-FEEDBACK (NIL: none), \"*\" without credentials, each name
-as an exact literal, a forbid for non-tokens."
-  (list
-   (when fallback-feedback
-     (list `(forbid :id ,(format nil "~A-not-allowed" action) :action ,action
-                    :feedback ,fallback-feedback)))
-   (append
-    (when (member "*" names :test #'string=)
-      (list `(permit :id ,(format nil "~A-any" action) :action ,action :resource "*"
-                     :when (not (credentials)))))
-    (loop for name in names
-          for i from 0
-          when (%cors-literal-p name "/\\")
-            collect `(permit :id ,(format nil "~A-~D" action i) :action ,action
-                             :resource (:path ,name))))
+(defun %cors-origin-rules (origins)
+  (let ((listed (if (stringp origins) (list origins) origins)))
+    (values
+     (unless (eq origins :all)
+       `(forbid :id "origin-not-allowed"
+                :feedback ,(format nil "The origin is not in the allowed origins (~A)."
+                                   (%cors-names-text listed))))
+     (append
+      (if (eq origins :all)
+          '((permit :id "origin-any" :action "origin" :resource "*"
+             :when (or (credentials) (not (send-wildcard)))
+             :obligation (allow-origin "echo"))
+            (permit :id "origin-any-wildcard" :action "origin" :resource "*"
+             :when (and (send-wildcard) (not (credentials)))
+             :obligation (allow-origin "*")))
+          (loop for origin in listed
+                for i from 0
+                when (plusp (length origin))
+                  collect `(permit :id ,(format nil "origin-~D" i) :action "origin"
+                                   :resource (:exact ,(string-downcase origin))
+                                   :obligation (allow-origin "echo"))))
+      '((forbid :id "origin-malformed" :action "origin" :when (malformed-origin)
+         :feedback "The Origin header is not a serialized origin or \"null\" (RFC 6454 7.1, 7.3)."))))))
+
+(defun %cors-token-rules (action names)
+  "Permits for the method or header NAMES (strings, as compared): \"*\" without
+credentials, each name exactly; a forbid for non-tokens."
+  (append
+   (when (member "*" names :test #'string=)
+     (list `(permit :id ,(format nil "~A-any" action) :action ,action :resource "*"
+                    :when (not (credentials)))))
+   (loop for name in names
+         for i from 0
+         when (plusp (length name))
+           collect `(permit :id ,(format nil "~A-~D" action i) :action ,action
+                            :resource (:exact ,name)))
    (list `(forbid :id ,(format nil "~A-not-token" action) :action ,action :resource "*/*"
                   :feedback ,(format nil "Not an HTTP ~A token." action)))))
 
 (defun %cors-method-rules (methods)
   (let ((names (mapcar #'string methods)))
-    (destructuring-bind (fallbacks permits forbids)
-        (%cors-token-rules
-         "method" names
-         (format nil "The method is not in the allowed methods (~A); GET, HEAD and POST ~
-                      always pass; methods compare byte for byte."
-                 (%cors-names-text names)))
-      (list fallbacks
-            (append (loop for m in +cors-safelisted-methods+
-                          collect `(permit :id ,(format nil "method-safelisted-~(~A~)" m)
-                                           :action "method" :resource (:path ,m)))
-                    permits)
-            forbids))))
+    (values
+     `(forbid :id "method-not-allowed"
+              :feedback ,(format nil "The method is not in the allowed methods (~A); GET, HEAD ~
+                                      and POST always pass; methods compare byte for byte."
+                                 (%cors-names-text names)))
+     (append (loop for m in +cors-safelisted-methods+
+                   collect `(permit :id ,(format nil "method-safelisted-~(~A~)" m)
+                                    :action "method" :resource (:exact ,m)))
+             (%cors-token-rules "method" names)))))
 
 (defun %cors-header-rules (allow-headers)
   (if (eq allow-headers :all)
-      (list '()
-            '((permit :id "header-all" :action "header" :resource "*"))
-            '((forbid :id "header-not-token" :action "header" :resource "*/*"
-               :feedback "Not an HTTP header token.")))
+      (values nil
+              '((permit :id "header-all" :action "header" :resource "*")
+                (forbid :id "header-not-token" :action "header" :resource "*/*"
+                 :feedback "Not an HTTP header token.")))
       (let ((names (mapcar (lambda (n) (string-downcase (string n))) allow-headers)))
-        (destructuring-bind (fallbacks permits forbids)
-            (%cors-token-rules
-             "header" names
-             (format nil "The header is not in the allowed headers (~A)."
-                     (%cors-names-text names)))
-          (list fallbacks permits
-                (append
-                 forbids
-                 ;; Fetch 2.2.2: "*" never covers Authorization; it must be listed by name.
-                 (when (and (member "*" names :test #'string=)
-                            (not (member "authorization" names :test #'string=)))
-                   (list '(forbid :id "header-any-authorization" :action "header"
-                           :resource (:path "authorization") :when (not (credentials))
-                           :feedback "\"*\" does not cover Authorization; list it by name (Fetch 2.2.2).")))))))))
+        (values
+         `(forbid :id "header-not-allowed"
+                  :feedback ,(format nil "The header is not in the allowed headers (~A)."
+                                     (%cors-names-text names)))
+         (append
+          (%cors-token-rules "header" names)
+          ;; Fetch 2.2.2: "*" never covers Authorization; it must be listed by name.
+          (when (and (member "*" names :test #'string=)
+                     (not (member "authorization" names :test #'string=)))
+            (list '(forbid :id "header-any-authorization" :action "header"
+                    :resource (:exact "authorization") :when (not (credentials))
+                    :feedback "\"*\" does not cover Authorization; list it by name (Fetch 2.2.2)."))))))))
 
-(defun %cors-options-policy (handler origins methods allow-headers)
-  "The outer layer for these (checked) values; cached by EQUAL on them. Call
-under *CORS-LOCK*."
-  ;; A copy: an option list changed in place must not change the cached key.
-  (let ((key (copy-tree (list origins methods allow-headers)))
-        (cell (slot-value handler '%cors-outer-cache)))
+(defun %cors-action-policy (action default rules)
+  "The options policy of ACTION: :FORBID-OVERRIDES over RULES, the named
+DEFAULT, and a permit for each other action, so that a layered policy of all
+three decides every action as its own policy does."
+  (policy-protocol:make-policy
+   :name "cors-options"
+   :combining :forbid-overrides
+   :default default
+   :rules (append rules
+                  (loop for other in +cors-actions+
+                        unless (string= other action)
+                          collect `(permit :id ,(format nil "other-action-~A" other)
+                                           :action ,other)))))
+
+(defun %cors-cached (handler slot key build)
+  "The value cached in SLOT under KEY (EQUAL), else BUILD's value, stored. The
+handler's lock guards only reading and storing the (KEY . VALUE) cell, which is
+never changed after it is made: BUILD runs without it."
+  (let ((cell (bt:with-lock-held ((slot-value handler '%cors-cache-lock))
+                (slot-value handler slot))))
     (if (and cell (equal key (car cell)))
         (cdr cell)
-        (let* ((groups (list (%cors-origin-rules origins)
-                             (%cors-method-rules methods)
-                             (%cors-header-rules allow-headers)))
-               (policy (policy-protocol:make-policy
-                        :name "cors-options"
-                        :combining :last-match
-                        ;; fallbacks, then permits, then hard forbids
-                        :rules (loop for k below 3
-                                     append (loop for g in groups append (nth k g))))))
-          (setf (slot-value handler '%cors-outer-cache) (cons key policy))
-          policy))))
+        (let ((value (funcall build)))
+          (bt:with-lock-held ((slot-value handler '%cors-cache-lock))
+            (setf (slot-value handler slot) (cons key value)))
+          value))))
 
-(defvar *cors-lock* (bt:make-recursive-lock "middleware-cors policy")
-  "Held around building and evaluating policies (policy-protocol#2: EVALUATE-POLICY
-is not thread-safe; :CORS-POLICY layers may be shared across handlers).")
+(defun %cors-options-policies (handler origins methods allow-headers)
+  "The options policies (origin method header) for these (checked) values."
+  ;; A copy: an option list changed in place must not change the cached key.
+  (%cors-cached handler '%cors-outer-cache (copy-tree (list origins methods allow-headers))
+                (lambda ()
+                  (loop for action in +cors-actions+
+                        for rules-fn in (list (lambda () (%cors-origin-rules origins))
+                                              (lambda () (%cors-method-rules methods))
+                                              (lambda () (%cors-header-rules allow-headers)))
+                        collect (multiple-value-bind (default rules) (funcall rules-fn)
+                                  (%cors-action-policy action default rules))))))
 
-(defmethod cors-policy ((handler cors-handler) request)
-  "The options layer, plus :CORS-POLICY as an INNER layer (file header, THE POLICY)."
-  (let ((option-values (%cors-values handler request)))
-    (bt:with-recursive-lock-held (*cors-lock*)
-      (let* ((outer (%cors-options-policy handler (getf option-values :origins)
+(defun %cors-policies (handler request)
+  "(POLICY . CHECK-POLICIES): the options policies layered with :CORS-POLICY,
+and per action the policy its check is decided with (its own options policy
+and the :CORS-POLICY layer)."
+  (let* ((option-values (%cors-values handler request))
+         (options (%cors-options-policies handler (getf option-values :origins)
                                           (getf option-values :methods)
                                           (getf option-values :allow-headers)))
-             (named (getf option-values :policy))
-             (layer (if (symbolp named)
-                        (and named (or (policy-protocol:find-policy named) named))
-                        named))
-             (cell (slot-value handler '%cors-layered-cache)))
-        (cond ((null layer) outer)
-              ((and cell (eq (caar cell) outer) (eq (cdar cell) layer)) (cdr cell))
-              (t (let ((layered (policy-protocol:make-layered-policy outer layer)))
-                   (setf (slot-value handler '%cors-layered-cache)
-                         (cons (cons outer layer) layered))
-                   layered)))))))
+         (named (getf option-values :policy))
+         (layer (if (symbolp named)
+                    (and named (or (policy-protocol:find-policy named) named))
+                    named)))
+    (%cors-cached handler '%cors-layered-cache (list options layer)
+                  (lambda ()
+                    (flet ((layered (policies)
+                             (apply #'policy-protocol:make-layered-policy
+                                    (append policies (and layer (list layer))))))
+                      (cons (layered options)
+                            (loop for action in +cors-actions+
+                                  for policy in options
+                                  collect (cons action (if layer (layered (list policy)) policy)))))))))
+
+(defmethod cors-policy ((handler cors-handler) request)
+  "The options policies, plus :CORS-POLICY as an INNER layer (file header, THE POLICY)."
+  (car (%cors-policies handler request)))
+
+(defun %cors-check-policies (handler policy)
+  "The per-action check policies when POLICY is the one the default CORS-POLICY
+method built for HANDLER; else NIL (POLICY decides every check)."
+  (let ((cell (bt:with-lock-held ((slot-value handler '%cors-cache-lock))
+                (slot-value handler '%cors-layered-cache))))
+    (and cell (eq policy (cadr cell)) (cddr cell))))
 
 ;;; The decision (file header, THE DECISION)
 
@@ -591,10 +614,9 @@ is not thread-safe; :CORS-POLICY layers may be shared across handlers).")
   (eq :permit (policy-protocol:decision-effect decision)))
 
 (defun %cors-evaluate (policy action resources context)
-  (bt:with-recursive-lock-held (*cors-lock*)
-    (policy-protocol:evaluate-policy
-     policy (list :action action :resources resources :context context)
-     :obligations '("allow-origin"))))
+  (policy-protocol:evaluate-policy
+   policy (list :action action :resources resources :context context)
+   :obligations '("allow-origin")))
 
 (defun %cors-allow-origin-form (decision origin)
   "The Allow-Origin value the permit DECISION's obligation names: \"*\" or ORIGIN."
@@ -630,11 +652,14 @@ is not thread-safe; :CORS-POLICY layers may be shared across handlers).")
                                    '((malformed-origin)))))
              (checks (append (list (list :origin "origin" (list (string-downcase origin))))
                              (and preflight-p (list (list :method "method" (list method))))
-                             (and preflight-p lowered (list (list :headers "header" lowered))))))
-        (bt:with-recursive-lock-held (*cors-lock*)
-          (let* ((policy (cors-policy handler request))
-                 (decisions (loop for (check action resources) in checks
-                                  for d = (%cors-evaluate policy action resources context)
+                             (and preflight-p lowered (list (list :headers "header" lowered)))))
+             (policy (cors-policy handler request))
+             (check-policies (%cors-check-policies handler policy)))
+        (flet ((evaluate (action resources)
+                 (%cors-evaluate (or (cdr (assoc action check-policies :test #'string=)) policy)
+                                 action resources context)))
+          (let* ((decisions (loop for (check action resources) in checks
+                                  for d = (evaluate action resources)
                                   collect (cons check d)
                                   until (not (%permit-p d))))
                  (refusal (car (find-if-not #'%permit-p decisions :key #'cdr)))
@@ -647,8 +672,7 @@ is not thread-safe; :CORS-POLICY layers may be shared across handlers).")
                             written
                             (loop for name in written
                                   for lower in lowered
-                                  when (%permit-p (%cors-evaluate policy "header"
-                                                                  (list lower) context))
+                                  when (%permit-p (evaluate "header" (list lower)))
                                     collect name)))))
             (make-instance 'cors-decision
                            :origin origin
@@ -809,7 +833,7 @@ Vary names Origin and that ends with the additions it lacks."
          (preflight-p (and origin (%cors-preflight-p request)))
          (decision (%cors-decide handler request origin preflight-p))
          (*%cors-current* (list handler request origin preflight-p decision)))
-    ;; Signalled outside *CORS-LOCK*: a handler may call EXPLAIN-CORS or log.
+    ;; Signalled before answering: a handler may call EXPLAIN-CORS or log.
     (when (and origin (not (cors-decision-allowed-p decision)))
       (signal 'cors-request-refused :decision decision
                                      :reason (%cors-refusal-reason decision)))

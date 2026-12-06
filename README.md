@@ -4,6 +4,7 @@
 
 - Options `:cors-origins`, `:cors-methods`, `:cors-allow-headers`, `:cors-expose-headers`, `:cors-credentials`, `:cors-max-age`, `:cors-send-wildcard`, `:cors-policy`; each may also be a function of the request.
 - The allow / deny decisions run on [policy-protocol](https://github.com/egao1980/policy-protocol). `cors-decision` and `explain-cors` say why a request was refused: the refused origin, method or header names, the rule that refused it and what is allowed, e.g. `CORS request refused: origin "https://evil.example" (rule origin-not-allowed, layer cors-options). The origin is not in the allowed origins (https://a.example).` A refusal signals `cors-request-refused`; its `cors-refused-reason` is that same line. `:cors-policy` adds a policy layer (also loadable from JSON / TOML) that can only tighten.
+- Thread safe: no process-wide lock. A slow `cors-policy` method blocks no other request.
 - `cors-headers` gives the headers for an origin; mixins may specialize it.
 - Package `middleware-cors`, nickname `stack-middleware-cors`. The file header of `src/cors.lisp` is the specification. Brief: [cl-stack middleware.md, M3](https://github.com/egao1980/cl-stack/blob/main/docs/capabilities/middleware.md).
 - HTTP request accessors are Clack-specific for now: the mixin reads headers from `clack-request` ([middleware-backend-clack](https://github.com/egao1980/middleware-backend-clack)) and passes other requests through.
@@ -24,6 +25,11 @@ Spec evidence: the [cl-stack-demos `harness/middleware`](https://github.com/egao
 ```sh
 cl-repo test --system middleware-cors
 ```
+
+## Changes
+
+- 0.3.0: no global lock (#10); options layers back on `:forbid-overrides`, one per action, each with a named default forbid (`origin-not-allowed`, `method-not-allowed`, `header-not-allowed`); option values match as `(:exact ...)` patterns. Needs policy-protocol 0.3.0.
+- 0.2.2: refusals name a rule and say what is allowed (#12).
 
 ## License
 

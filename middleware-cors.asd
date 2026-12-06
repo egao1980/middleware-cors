@@ -1,13 +1,13 @@
 (defsystem "middleware-cors"
-  :version "0.2.2"
+  :version "0.3.0"
   :description "middleware-protocol mixin CORS-HANDLER: CORS headers and preflight answers for Clack requests, Fetch-spec conformant, decided on policy-protocol"
   :author "egao1980"
   :license "MIT"
   :depends-on ((:version "middleware-protocol" "0.3.0")
                "middleware-backend-clack"
-               (:version "policy-protocol" "0.1.0")
-               (:version "logic-protocol" "0.2.0")
-               (:version "logic-backend-datalog" "0.2.0")
+               (:version "policy-protocol" "0.3.0")
+               (:version "logic-protocol" "0.3.0")
+               (:version "logic-backend-datalog" "0.3.0")
                "bordeaux-threads")
   :pathname "src"
   :serial t
@@ -18,6 +18,7 @@
 (defsystem "middleware-cors/tests"
   :depends-on ("middleware-cors"
                "policy-protocol"
+               "bordeaux-threads"
                "rove")
   :pathname "tests"
   :serial t
@@ -25,7 +26,8 @@
                (:file "support")
                (:file "cors-test")
                (:file "spec-test")
-               (:file "policy-test"))
+               (:file "policy-test")
+               (:file "concurrency-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))
