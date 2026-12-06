@@ -259,3 +259,42 @@
       (ok (search "rule-0" line) "the layer's rule")
       (ok (search "cors-data" line :test #'char-equal) "the layer")
       (ok (search "B is blocked" line) "the layer's feedback"))))
+
+;;; 0.3.0: one options layer per action on :FORBID-OVERRIDES, named defaults,
+;;; exact names (policy-protocol#6, #7)
+
+(defun %rule-id (decision)
+  (let ((rule (policy-protocol:decision-rule decision)))
+    (and rule (policy-protocol:policy-rule-id rule))))
+
+(deftest cors-options-layers-per-action
+  (let* ((handler (%cors-handler :cors-origins (list +origin-a+) :cors-methods '("PUT")
+                                 :cors-allow-headers '("X-Token")))
+         (policy (cors-policy handler (%cors-request :get "origin" +origin-a+))))
+    (testing "the policy alone decides every action"
+      (flet ((decide (action resource)
+               (let ((d (policy-protocol:evaluate-policy
+                         policy (list :action action :resources (list resource))
+                         :obligations '("allow-origin"))))
+                 (list (policy-protocol:decision-effect d) (%rule-id d)))))
+        (ok (equal '(:forbid "origin-not-allowed") (decide "origin" "https://evil.example")))
+        (ok (equal '(:forbid "method-not-allowed") (decide "method" "DELETE")))
+        (ok (equal '(:forbid "header-not-allowed") (decide "header" "x-other")))
+        (ok (equal '(:forbid "header-not-token") (decide "header" "a/b")))
+        (ok (eq :permit (first (decide "origin" +origin-a+))))
+        (ok (eq :permit (first (decide "method" "PUT"))))
+        (ok (eq :permit (first (decide "header" "x-token"))))))
+    (testing "a check's permit names its own rule"
+      (let ((d (cors-decision handler (%preflight +origin-a+ "PUT" "x-token"))))
+        (ok (equal "origin-0" (%rule-id (%check-decision d :origin))))
+        (ok (equal "method-0" (%rule-id (%check-decision d :method))))
+        (ok (equal "header-0" (%rule-id (%check-decision d :headers))))))
+    (testing "a named default is the deciding rule"
+      (let ((pd (%check-decision (cors-decision handler (%preflight +origin-a+ "DELETE")) :method)))
+        (ok (policy-protocol:decision-default-p pd))
+        (ok (equal "method-not-allowed" (%rule-id pd))))))
+  (testing "names match exactly: * is a plain character"
+    (let ((handler (%cors-handler :cors-allow-headers '("x-*") :cors-credentials t)))
+      (ok (cors-decision-allowed-p (cors-decision handler (%preflight +origin-a+ "GET" "x-*"))))
+      (ok (eq :headers (cors-decision-refusal
+                        (cors-decision handler (%preflight +origin-a+ "GET" "x-a"))))))))
