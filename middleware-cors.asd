@@ -1,7 +1,7 @@
 (defsystem "middleware-cors"
   :version "0.3.1"
   :description "middleware-protocol mixin CORS-HANDLER: CORS headers and preflight answers for Clack requests, Fetch-spec conformant, decided on policy-protocol"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "middleware-protocol" "0.3.0")
                "middleware-backend-clack"
