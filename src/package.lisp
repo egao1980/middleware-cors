@@ -31,4 +31,20 @@ on policy-protocol (file header of cors.lisp).")
            #:cors-option-error-function-p
            #:cors-request-refused
            #:cors-refused-decision
-           #:cors-refused-reason))
+           #:cors-refused-reason
+           #:origin-guard-handler
+           #:origin-guard-handler-allowed-hosts
+           #:origin-guard-handler-allowed-origins
+           #:origin-guard-handler-policy
+           #:origin-guard-policy
+           #:origin-guard-decision
+           #:origin-guard-decision-allowed-p
+           #:origin-guard-decision-refusal
+           #:origin-guard-decision-reason
+           #:origin-guard-decision-policy-decisions
+           #:origin-guard-option-error
+           #:origin-guard-option-error-option
+           #:origin-guard-refused
+           #:origin-guard-refused-decision
+           #:wrap-origin-guard
+           #:cors-credentials-origins-error))

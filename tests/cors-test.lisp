@@ -194,7 +194,8 @@
 
 (deftest cors-credentials-never-with-a-wildcard
   (dolist (preflight '(nil t))
-    (let ((response (handle (%cors-handler :cors-send-wildcard t :cors-credentials t)
+    (let ((response (handle (%cors-handler :cors-origins :all-with-credentials :cors-send-wildcard t
+                                           :cors-credentials t)
                             (if preflight
                                 (%cors-request :options
                                                "origin" +origin-a+
@@ -210,6 +211,48 @@
                           (%cors-request :get "origin" +origin-a+))))
     (ok (equal +origin-a+ (%header response :access-control-allow-origin)))
     (ok (equal "true" (%header response :access-control-allow-credentials)))))
+
+;;; 0.4.0 (#17): :ALL with credentials would reflect every origin, null
+;;; included, with Allow-Credentials: true.
+
+(deftest cors-credentials-with-all-origins-is-an-option-error
+  (let ((c (handler-case (progn (%cors-handler :cors-credentials t) nil)
+             (cors-option-error (c) c))))
+    (ok (typep c 'cors-option-error) "the default :ALL with credentials")
+    (when c
+      (ok (eq :cors-origins (cors-option-error-option c)))
+      (ok (eq :all (type-error-datum c)))
+      (ok (search "ALL-WITH-CREDENTIALS" (princ-to-string c)) "the report names the opt-in")))
+  (let ((handler (handler-bind ((cors-option-error
+                                  (lambda (c) (store-value (list +origin-a+) c))))
+                   (%cors-handler :cors-origins :all :cors-credentials t))))
+    (ok (equal (list +origin-a+) (cors-handler-origins handler)) "STORE-VALUE"))
+  (ok (%cors-handler :cors-credentials nil) ":ALL without credentials is fine"))
+
+(deftest cors-all-with-credentials-is-an-explicit-opt-in
+  (let ((handler (%cors-handler :cors-origins :all-with-credentials :cors-credentials t)))
+    (let ((response (handle handler (%cors-request :get "origin" +origin-b+))))
+      (ok (equal +origin-b+ (%header response :access-control-allow-origin)))
+      (ok (equal "true" (%header response :access-control-allow-credentials))))
+    (let ((response (handle handler (%cors-request :get "origin" "null"))))
+      (ok (null (%header response :access-control-allow-origin)) "never null with credentials")
+      (ok (null (%header response :access-control-allow-credentials)))))
+  (let ((response (handle (%cors-handler :cors-origins :all-with-credentials)
+                          (%cors-request :get "origin" "null"))))
+    (ok (equal "null" (%header response :access-control-allow-origin))
+        "without credentials it is :ALL")))
+
+(deftest cors-all-with-credentials-from-functions-use-value
+  (let* ((handler (%cors-handler :cors-origins (constantly :all) :cors-credentials t))
+         (request (lambda () (handle handler (%cors-request :get "origin" +origin-a+))))
+         (c (handler-case (progn (funcall request) nil)
+              (cors-option-error (c) c))))
+    (ok (typep c 'cors-option-error) "checked per request")
+    (ok (and c (cors-option-error-function-p c)))
+    (let ((response (handler-bind ((cors-option-error
+                                     (lambda (c) (use-value (list +origin-a+) c))))
+                      (funcall request))))
+      (ok (equal +origin-a+ (%header response :access-control-allow-origin))))))
 
 ;;; Values as functions of the request
 

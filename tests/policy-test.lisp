@@ -47,7 +47,8 @@
     (ok (cors-decision-allowed-p d))
     (ok (equal "*" (cors-decision-allow-origin d)))
     (ok (not (cors-decision-vary-origin-p d))))
-  (let ((d (cors-decision (%cors-handler :cors-send-wildcard t :cors-credentials t)
+  (let ((d (cors-decision (%cors-handler :cors-origins :all-with-credentials :cors-send-wildcard t
+                                         :cors-credentials t)
                           (%cors-request :get "origin" +origin-a+))))
     (ok (equal +origin-a+ (cors-decision-allow-origin d)) "never * with credentials")))
 
@@ -151,7 +152,8 @@
                         :access-control-allow-methods))
         "DELETE without credentials: the layer's condition is false"))
   (let* ((layer (policy-protocol:load-policy +data-policy+))
-         (handler (%cors-handler :cors-credentials t :cors-policy layer)))
+         (handler (%cors-handler :cors-origins :all-with-credentials :cors-credentials t
+                                 :cors-policy layer)))
     (ok (null (%header (handle handler (%preflight +origin-a+ "DELETE"))
                        :access-control-allow-methods))
         "DELETE with credentials: forbidden through the (credentials) fact")
@@ -294,7 +296,8 @@
         (ok (policy-protocol:decision-default-p pd))
         (ok (equal "method-not-allowed" (%rule-id pd))))))
   (testing "names match exactly: * is a plain character"
-    (let ((handler (%cors-handler :cors-allow-headers '("x-*") :cors-credentials t)))
+    (let ((handler (%cors-handler :cors-origins :all-with-credentials :cors-allow-headers '("x-*")
+                                  :cors-credentials t)))
       (ok (cors-decision-allowed-p (cors-decision handler (%preflight +origin-a+ "GET" "x-*"))))
       (ok (eq :headers (cors-decision-refusal
                         (cors-decision handler (%preflight +origin-a+ "GET" "x-a"))))))))

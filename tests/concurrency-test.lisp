@@ -77,7 +77,8 @@ the decisions that differ from one thread's, and the errors the threads saw."
   (testing "with a :CORS-POLICY layer shared by two handlers"
     (let* ((layer (policy-protocol:load-policy +data-policy+))
            (h1 (%cors-handler :cors-origins (list +origin-a+ +origin-b+) :cors-policy layer))
-           (h2 (%cors-handler :cors-credentials t :cors-policy layer))
+           (h2 (%cors-handler :cors-origins :all-with-credentials :cors-credentials t
+                              :cors-policy layer))
            (requests (%mixed-requests)))
       (ok (zerop (%concurrent-mismatches h1 requests :rounds 50)))
       (ok (zerop (%concurrent-mismatches h2 requests :rounds 50))))))

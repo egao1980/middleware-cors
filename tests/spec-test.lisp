@@ -16,12 +16,15 @@
     ("preflight" (:cors-origins (,+origin-a+ ,+origin-b+) :cors-methods ("GET" "POST" "PUT")
                   :cors-allow-headers ("Content-Type" "X-Token") :cors-max-age 600))
     ("creds" (:cors-origins (,+origin-a+ ,+origin-b+) :cors-credentials t))
-    ("creds-all" (:cors-credentials t))
+    ;; 0.4.0 (#17): any origin with credentials is an explicit opt-in.
+    ("creds-all" (:cors-origins :all-with-credentials :cors-credentials t))
     ("wildcard" (:cors-send-wildcard t))
-    ("wildcard-creds" (:cors-send-wildcard t :cors-credentials t))
+    ("wildcard-creds" (:cors-origins :all-with-credentials :cors-send-wildcard t
+                       :cors-credentials t))
     ("star" (:cors-methods ("*") :cors-allow-headers ("*") :cors-expose-headers ("*")
              :cors-send-wildcard t))
-    ("star-creds" (:cors-methods ("*") :cors-allow-headers ("*") :cors-expose-headers ("*")
+    ("star-creds" (:cors-origins :all-with-credentials
+                   :cors-methods ("*") :cors-allow-headers ("*") :cors-expose-headers ("*")
                    :cors-credentials t))
     ("slash" (:cors-origins ("https://a.example/")))
     ("put-only" (:cors-methods ("PUT") :cors-allow-headers ("X-Token")))
@@ -54,10 +57,9 @@
      (("vary" . "Origin")))
     ("get-null" "3.3.3, RFC 6454 6.1: null is an origin" "listed" :get ("origin" "null") t
      (("vary" . "Origin")))
-    ("get-null-creds-all" "3.3.3, RFC 6454 6.1: null is an origin" "creds-all" :get
+    ("get-null-creds-all" "#17: null is never covered by any origin with credentials" "creds-all" :get
      ("origin" "null") t
-     (("access-control-allow-origin" . "null") ("access-control-allow-credentials" . "true")
-      ("vary" . "Origin")))
+     (("vary" . "Origin")))
     ("get-expose" "3.3.3, 4.1 step 14.1: Expose-Headers on the response" "expose" :get
      ("origin" ,+origin-a+) t
      (("access-control-allow-origin" . ,+origin-a+) ("vary" . "Origin")
