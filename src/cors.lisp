@@ -1,4 +1,4 @@
-;;;; middleware-cors 0.3.1: CORS-HANDLER, the CORS mixin of middleware-protocol,
+;;;; middleware-cors 0.4.0: CORS-HANDLER, the CORS mixin of middleware-protocol,
 ;;;; conformant to the WHATWG Fetch Standard (https://fetch.spec.whatwg.org/:
 ;;;; 3.3 CORS protocol, 4.8 CORS-preflight fetch, 4.10 CORS check, and "CORS
 ;;;; protocol and HTTP caches"). The allow / deny decisions go through
@@ -6,6 +6,7 @@
 ;;;; docs/capabilities/middleware.md, M3). Header formatting, list splitting,
 ;;;; Vary merging and the option type checks stay plain Lisp.
 ;;;; Spec evidence: the cl-stack-demos harness/middleware oracle and checklist.
+;;;; The Host / Origin guard ORIGIN-GUARD-HANDLER is in origin-guard.lisp.
 ;;;;
 ;;;; CORS-HANDLER (a mixin, subclass of HANDLER)
 ;;;;
@@ -19,12 +20,15 @@
 ;;;;     :CORS-MAX-AGE        CORS-HANDLER-MAX-AGE        NIL
 ;;;;     :CORS-SEND-WILDCARD  CORS-HANDLER-SEND-WILDCARD  NIL
 ;;;;     :CORS-POLICY         CORS-HANDLER-POLICY         NIL
-;;;;   * ORIGINS: :ALL, a string, or a list of strings. An origin is allowed
-;;;;     when, with its scheme and host lowercased, it equals one of them
-;;;;     (likewise lowercased); any well-formed origin for :ALL. "null" is an
-;;;;     origin like any other (RFC 6454 6.1). Configured values are not
-;;;;     checked for being serialized origins ("https://a.example/" matches
-;;;;     nothing).
+;;;;   * ORIGINS: :ALL, :ALL-WITH-CREDENTIALS, a string, or a list of strings.
+;;;;     An origin is allowed when, with its scheme and host lowercased, it
+;;;;     equals one of them (likewise lowercased); any well-formed origin for
+;;;;     :ALL. "null" is an origin like any other (RFC 6454 6.1). :ALL with
+;;;;     credentials is refused (OPTION ERRORS): it would echo every origin
+;;;;     with Allow-Credentials. :ALL-WITH-CREDENTIALS is the explicit opt-in;
+;;;;     "null" is then refused while credentials are on (list it to allow
+;;;;     it). Configured values are not checked for being serialized origins
+;;;;     ("https://a.example/" matches nothing).
 ;;;;   * METHODS: a list of method names, strings or keywords (a keyword
 ;;;;     stands for its SYMBOL-NAME). Compared byte for byte (STRING=) with
 ;;;;     the requested method (4.8 step 7.5; methods are case-sensitive,
@@ -63,6 +67,10 @@
 ;;;;     (value): use VALUE for this request only; it is checked again.
 ;;;;   A circular or dotted list is of the wrong type: CORS-OPTION-ERROR, never
 ;;;;   a hang. (SETF CORS-HANDLER-…) does not check; the next request does.
+;;;;   0.4.0 (#17): ORIGINS :ALL with CREDENTIALS true signals
+;;;;   CORS-CREDENTIALS-ORIGINS-ERROR (a CORS-OPTION-ERROR for :CORS-ORIGINS,
+;;;;   datum :ALL), with the same restarts: list the origins, or opt in with
+;;;;   :ALL-WITH-CREDENTIALS.
 ;;;;
 ;;;; THE POLICY (policy-protocol 0.4.0, on logic-protocol's default Datalog
 ;;;; backend, which loading logic-backend-datalog installs)
@@ -244,7 +252,8 @@
   (and (%proper-list-p x) (every (lambda (e) (typep e '(or string symbol))) x)))
 
 (defun %cors-origins-p (x)
-  (or (eq x :all) (stringp x) (and (%proper-list-p x) (every #'stringp x))))
+  (or (eq x :all) (eq x :all-with-credentials) (stringp x)
+      (and (%proper-list-p x) (every #'stringp x))))
 
 (defun %cors-allow-headers-p (x) (or (eq x :all) (%cors-names-p x)))
 
@@ -257,8 +266,9 @@
 
 (defparameter +cors-options+
   ;; (slot initarg key expected-type predicate words)
-  '((%cors-origins :cors-origins :origins (or (eql :all) string list) %cors-origins-p
-     "the keyword :ALL, a string, or a proper list of strings")
+  '((%cors-origins :cors-origins :origins (or (member :all :all-with-credentials) string list)
+                   %cors-origins-p
+                   "the keyword :ALL or :ALL-WITH-CREDENTIALS, a string, or a proper list of strings")
     (%cors-methods :cors-methods :methods list %cors-names-p
      "a proper list of strings or symbols")
     (%cors-allow-headers :cors-allow-headers :allow-headers (or (eql :all) list)
@@ -293,6 +303,17 @@ policy-protocol types only), exact check, the wanted value in words (file header
                        (sixth row) (type-error-expected-type c)
                        (cors-option-error-function-p c)))))
   (:documentation "A CORS option value of the wrong type (file header, OPTION ERRORS)."))
+
+(define-condition cors-credentials-origins-error (cors-option-error)
+  ()
+  (:report (lambda (c s)
+             (format s "CORS option ~S: ~S with :CORS-CREDENTIALS true would echo every ~
+                        origin, \"null\" included, with Access-Control-Allow-Credentials: true; ~
+                        list the origins, or opt in with :ALL-WITH-CREDENTIALS~
+                        ~:[~; (the value of its function)~]"
+                     (cors-option-error-option c) (type-error-datum c)
+                     (cors-option-error-function-p c))))
+  (:documentation "0.4.0 (#17): :CORS-ORIGINS :ALL with credentials on (file header, OPTION ERRORS)."))
 
 (define-condition cors-request-refused (condition)
   ((decision :initarg :decision :reader cors-refused-decision
@@ -330,29 +351,62 @@ policy-protocol types only), exact check, the wanted value in words (file header
                  (setf value new))))
     value))
 
+(defun %cors-checked-credentials (origins credentials function-p restart)
+  "ORIGINS once it is not :ALL with CREDENTIALS true (#17). Else
+CORS-CREDENTIALS-ORIGINS-ERROR with RESTART taking new origins, checked again."
+  (loop with row = (find :cors-origins +cors-options+ :key #'second)
+        while (and (eq origins :all) credentials)
+        do (restart-case (error 'cors-credentials-origins-error
+                                :option :cors-origins :datum origins
+                                :expected-type '(or (eql :all-with-credentials) string list)
+                                :function-p function-p)
+             (store-value (new)
+               :test (lambda (c) (declare (ignore c)) (eq restart 'store-value))
+               :report (lambda (s) (format s "Store new origins in the option :CORS-ORIGINS."))
+               :interactive %cors-read-value
+               (setf origins (%cors-checked row new function-p restart)))
+             (use-value (new)
+               :test (lambda (c) (declare (ignore c)) (eq restart 'use-value))
+               :report (lambda (s) (format s "Use origins for this request."))
+               :interactive %cors-read-value
+               (setf origins (%cors-checked row new function-p restart)))))
+  origins)
+
 (defmethod initialize-instance :after ((handler cors-handler) &key)
   "Check the plain option values (STORE-VALUE); function values are checked per request."
   (dolist (row +cors-options+)
     (let ((value (slot-value handler (first row))))
       (unless (functionp value)
         (setf (slot-value handler (first row))
-              (%cors-checked row value nil 'store-value))))))
+              (%cors-checked row value nil 'store-value)))))
+  (let ((origins (slot-value handler '%cors-origins))
+        (credentials (slot-value handler '%cors-credentials)))
+    (unless (or (functionp origins) (functionp credentials))
+      (setf (slot-value handler '%cors-origins)
+            (%cors-checked-credentials origins credentials nil 'store-value)))))
 
 (defvar *%cors-snapshot* nil
   "(handler request . plist) of the option values read for the request at hand.")
 
 (defun %cors-values (handler request)
   "The checked option values for REQUEST as a plist keyed by the table's keys: each
-function called once per request (in HANDLE's extent), each value checked (USE-VALUE)."
+function called once per request (in HANDLE's extent), each value checked (USE-VALUE),
+:ORIGINS :ALL never with credentials (#17)."
   (let ((memo *%cors-snapshot*))
     (if (and memo (eq (first memo) handler) (eq (second memo) request))
         (cddr memo)
-        (loop for row in +cors-options+
-              for raw = (slot-value handler (first row))
-              for function-p = (functionp raw)
-              collect (third row)
-              collect (%cors-checked row (if function-p (funcall raw request) raw)
-                                     function-p 'use-value)))))
+        (let ((plist (loop for row in +cors-options+
+                           for raw = (slot-value handler (first row))
+                           for function-p = (functionp raw)
+                           collect (third row)
+                           collect (%cors-checked row (if function-p (funcall raw request) raw)
+                                                  function-p 'use-value))))
+          (setf (getf plist :origins)
+                (%cors-checked-credentials (getf plist :origins) (getf plist :credentials)
+                                           (or (functionp (slot-value handler '%cors-origins))
+                                               (functionp (slot-value handler '%cors-credentials)))
+                                           'use-value))
+          plist))))
 
 (defun %cors-static-wildcard-p (handler)
   "STATIC \"*\" (file header): from the slots alone, no option function called.
@@ -445,20 +499,26 @@ Never with a :CORS-POLICY layer: then EVALUATE-POLICY decides each request."
 ;;; hard forbids.
 
 (defun %cors-origin-rules (origins)
-  (let ((listed (if (stringp origins) (list origins) origins)))
+  (let ((listed (if (stringp origins) (list origins) origins))
+        (any (member origins '(:all :all-with-credentials))))
     (values
-     (unless (eq origins :all)
+     (unless any
        `(forbid :id "origin-not-allowed" :for-action "origin"
                 :feedback ,(format nil "The origin is not in the allowed origins (~A)."
                                    (%cors-names-text listed))))
      (append
-      (if (eq origins :all)
+      (if any
           '((permit :id "origin-any" :action "origin" :resource "*"
-             :when (or (credentials) (not (send-wildcard)))
-             :obligation (allow-origin "echo"))
+                    :when (or (credentials) (not (send-wildcard)))
+                    :obligation (allow-origin "echo"))
             (permit :id "origin-any-wildcard" :action "origin" :resource "*"
-             :when (and (send-wildcard) (not (credentials)))
-             :obligation (allow-origin "*")))
+                    :when (and (send-wildcard) (not (credentials)))
+                    :obligation (allow-origin "*"))
+            ;; #17: "null" (sandboxed frames, file: pages) is never covered by
+            ;; any origin when credentials are on; list it to allow it.
+            (forbid :id "origin-any-null-credentials" :action "origin" :resource (:exact "null")
+                    :when (credentials)
+                    :feedback "\"null\" is not covered by any origin with credentials; list it to allow it."))
           (loop for origin in listed
                 for i from 0
                 when (plusp (length origin))
@@ -466,7 +526,7 @@ Never with a :CORS-POLICY layer: then EVALUATE-POLICY decides each request."
                                    :resource (:exact ,(string-downcase origin))
                                    :obligation (allow-origin "echo"))))
       '((forbid :id "origin-malformed" :action "origin" :when (malformed-origin)
-         :feedback "The Origin header is not a serialized origin or \"null\" (RFC 6454 7.1, 7.3)."))))))
+                :feedback "The Origin header is not a serialized origin or \"null\" (RFC 6454 7.1, 7.3)."))))))
 
 (defun %cors-token-rules (action names)
   "Permits for the method or header NAMES (strings, as compared): \"*\" without
